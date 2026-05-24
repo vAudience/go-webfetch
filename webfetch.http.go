@@ -94,10 +94,12 @@ func (f *Fetcher) httpGet(ctx context.Context, targetURL, userAgent string) ([]b
 	}
 	req.Header.Set(HeaderAccept, AcceptPreference)
 	req.Header.Set(HeaderUserAgent, userAgent)
-	// A surprising number of servers refuse cache-control'd HEAD/GETs;
-	// a fresh request with these defaults is the safest cross-vendor
-	// choice we've found.
-	req.Header.Set("Accept-Language", "de,en;q=0.7,*;q=0.5")
+	if f.cfg.AcceptLanguage != "" {
+		req.Header.Set("Accept-Language", f.cfg.AcceptLanguage)
+	}
+	// Identity encoding so the LimitReader body cap and content-type
+	// sniffing both see the actual server payload (rather than fighting
+	// a transparently-gunzipped stream).
 	req.Header.Set("Accept-Encoding", "identity")
 
 	resp, err := f.httpClient.Do(req)

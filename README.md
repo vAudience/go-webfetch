@@ -99,6 +99,7 @@ whole pipeline (we return the body as-is, after whitespace cleanup).
 | `MaxBodyBytes`          | `10 * 1024 * 1024`                   | hard body cap |
 | `UserAgent`             | Firefox 128 desktop UA               | outbound `User-Agent` (attempt 1) |
 | `MobileUserAgent`       | Chrome Mobile Android 14 UA          | outbound `User-Agent` (mobile retry) |
+| `AcceptLanguage`        | `""` (header omitted)                | `Accept-Language` header per request |
 | `AllowPrivateAddresses` | `false`                              | disable SSRF guard |
 | `MinContentLength`      | `500`                                | escalation threshold |
 | `IncludeLinks`          | `true`                               | preserve markdown link syntax |

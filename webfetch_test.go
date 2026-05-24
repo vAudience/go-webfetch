@@ -350,6 +350,53 @@ func TestFetch_MarkdownPassthrough(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------
+// Accept-Language header — configurable, off by default
+// ---------------------------------------------------------------------
+
+func TestFetch_AcceptLanguageHeader_SentWhenSet(t *testing.T) {
+	var seenAcceptLanguage string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenAcceptLanguage = r.Header.Get("Accept-Language")
+		w.Header().Set("Content-Type", "text/plain")
+		fmt.Fprint(w, "ok")
+	}))
+	defer srv.Close()
+
+	f := New(Config{
+		AllowPrivateAddresses: true,
+		AcceptLanguage:        "fr,en;q=0.7",
+		DisableAMP:            true,
+		DisableMobileRetry:    true,
+	})
+	_, _ = f.Fetch(context.Background(), srv.URL)
+	if seenAcceptLanguage != "fr,en;q=0.7" {
+		t.Errorf("expected Accept-Language to be propagated, got %q", seenAcceptLanguage)
+	}
+}
+
+func TestFetch_AcceptLanguageHeader_OmittedWhenEmpty(t *testing.T) {
+	var saw bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if _, ok := r.Header["Accept-Language"]; ok {
+			saw = true
+		}
+		w.Header().Set("Content-Type", "text/plain")
+		fmt.Fprint(w, "ok")
+	}))
+	defer srv.Close()
+
+	f := New(Config{
+		AllowPrivateAddresses: true,
+		DisableAMP:            true,
+		DisableMobileRetry:    true,
+	})
+	_, _ = f.Fetch(context.Background(), srv.URL)
+	if saw {
+		t.Error("expected no Accept-Language header when Config.AcceptLanguage is empty")
+	}
+}
+
+// ---------------------------------------------------------------------
 // Body cap enforcement
 // ---------------------------------------------------------------------
 

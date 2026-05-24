@@ -37,6 +37,11 @@ type Config struct {
 	// attempt produces less than MinContentLength chars. Default
 	// DefaultMobileUserAgent. Set to "" to disable mobile retry.
 	MobileUserAgent string
+	// AcceptLanguage is the `Accept-Language` header sent on every
+	// outbound request. Empty (the default) omits the header so the
+	// library stays language-neutral by default; set it explicitly
+	// per consuming service (e.g. "de,en;q=0.7,*;q=0.5" for argus).
+	AcceptLanguage string
 	// AllowPrivateAddresses disables the SSRF guard. Default false.
 	AllowPrivateAddresses bool
 	// MinContentLength is the "good enough" threshold. Below this, the
