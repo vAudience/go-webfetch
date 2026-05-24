@@ -26,6 +26,9 @@ func validateURL(targetURL string, allowPrivate bool) error {
 	if parsed.Scheme != SchemeHTTP && parsed.Scheme != SchemeHTTPS {
 		return fmt.Errorf("%s: %s", errInvalidScheme, parsed.Scheme)
 	}
+	if parsed.Host == "" {
+		return fmt.Errorf("%s: missing host", errURLParse)
+	}
 	if !allowPrivate {
 		host := parsed.Hostname()
 		if isPrivateHost(host) {
@@ -81,54 +84,21 @@ var privateRanges = func() []*net.IPNet {
 	return nets
 }()
 
-// fetchHTTPTier performs the fast tier: HTTP GET with content
-// negotiation, body cap, and tier-appropriate post-processing. HTML
-// responses run through readability + html-to-markdown; markdown and
-// plain-text responses are returned as-is.
-func (f *Fetcher) fetchHTTPTier(ctx context.Context, targetURL string) (*Result, error) {
-	body, contentType, statusCode, err := f.httpGet(ctx, targetURL)
-	if err != nil {
-		return nil, err
-	}
-
-	res := &Result{
-		URL:        targetURL,
-		TierUsed:   TierHTTP,
-		StatusCode: statusCode,
-	}
-
-	ct := detectContentType(contentType)
-	rawContent := string(body)
-	switch ct {
-	case MimeMarkdown, MimePlain:
-		res.Content = strings.TrimSpace(rawContent)
-		res.ContentLength = len(res.Content)
-		return res, nil
-	}
-
-	title, articleHTML, readErr := extractReadable(rawContent, targetURL)
-	if readErr != nil {
-		articleHTML = rawContent
-	} else {
-		res.Title = title
-	}
-
-	md, mdErr := htmlToMarkdown(articleHTML, f.cfg.IncludeLinks, f.cfg.IncludeImages)
-	if mdErr != nil {
-		return nil, fmt.Errorf("%s: %w", errMarkdownConvert, mdErr)
-	}
-	res.Content = md
-	res.ContentLength = len(md)
-	return res, nil
-}
-
-func (f *Fetcher) httpGet(ctx context.Context, targetURL string) ([]byte, string, int, error) {
+// httpGet performs one HTTP GET with content negotiation, body cap,
+// and the supplied User-Agent. Returns the raw body, the server's
+// Content-Type, and the HTTP status code.
+func (f *Fetcher) httpGet(ctx context.Context, targetURL, userAgent string) ([]byte, string, int, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
 	if err != nil {
 		return nil, "", 0, fmt.Errorf("%s: %w", errHTTPRequest, err)
 	}
 	req.Header.Set(HeaderAccept, AcceptPreference)
-	req.Header.Set(HeaderUserAgent, f.cfg.UserAgent)
+	req.Header.Set(HeaderUserAgent, userAgent)
+	// A surprising number of servers refuse cache-control'd HEAD/GETs;
+	// a fresh request with these defaults is the safest cross-vendor
+	// choice we've found.
+	req.Header.Set("Accept-Language", "de,en;q=0.7,*;q=0.5")
+	req.Header.Set("Accept-Encoding", "identity")
 
 	resp, err := f.httpClient.Do(req)
 	if err != nil {
@@ -157,11 +127,17 @@ func detectContentType(contentType string) string {
 	switch {
 	case strings.Contains(ct, MimeMarkdown):
 		return MimeMarkdown
-	case strings.Contains(ct, MimeHTML):
+	case strings.Contains(ct, MimeHTML), strings.Contains(ct, MimeXHTML):
 		return MimeHTML
 	case strings.Contains(ct, MimePlain):
 		return MimePlain
 	default:
 		return MimeHTML
 	}
+}
+
+// trimAndCleanup normalises a body that's already in markdown/plain
+// form — same whitespace policy as the markdown post-processor.
+func trimAndCleanup(s string) string {
+	return cleanupWhitespace(strings.TrimSpace(s))
 }

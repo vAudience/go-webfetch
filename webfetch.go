@@ -1,13 +1,17 @@
-// Package webfetch is a small, embeddable URL-fetch + content-extraction
-// library for Go services. It fetches a URL, extracts the article body
-// via readability, and converts the result to clean markdown. When the
-// fast HTTP path produces too little content (e.g. JS-rendered SPA),
-// it transparently escalates to the Jina Reader API as a second tier.
+// Package webfetch is a self-contained URL-fetch + content-extraction
+// library for Go services. It fetches a URL with smart same-origin
+// fallbacks (mobile UA retry, AMP-link discovery, OpenGraph / Twitter /
+// JSON-LD meta harvest, <noscript> body mining) and returns the best
+// candidate as clean markdown.
 //
 // Design goals:
-//   - Single self-contained package, no MCP/RPC dependencies.
-//   - Safe by default: SSRF guard, body-size limit, request timeout.
-//   - Predictable: deterministic tier order, no surprise tiers.
+//   - No external services. Every fetch attempt goes to the article's
+//     own origin — no third-party reader API, no AMP cache, no
+//     Wayback Machine.
+//   - Predictable: deterministic candidate ranking by content length
+//     with tie-break preferring readability > meta > noscript.
+//   - Safe by default: SSRF guard, body cap, request timeout, scheme
+//     allowlist.
 //   - Reusable across vAudience.AI Go services (argus, liz, ...).
 package webfetch
 
@@ -17,41 +21,41 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
-	"net/url"
 	"time"
 )
 
-// Config configures a Fetcher. Zero-value fields fall back to package
-// defaults; explicit zeros for booleans are honoured.
+// Config configures a Fetcher. Zero-valued fields fall back to package
+// defaults.
 type Config struct {
-	// HTTPTimeout caps each per-tier HTTP request. Default DefaultHTTPTimeout.
+	// HTTPTimeout caps each per-attempt HTTP request. Default DefaultHTTPTimeout.
 	HTTPTimeout time.Duration
 	// MaxBodyBytes is the response body cap. Default DefaultMaxBodyBytes.
 	MaxBodyBytes int64
-	// UserAgent sent on outbound requests. Default DefaultUserAgent.
+	// UserAgent sent on the desktop attempt. Default DefaultUserAgent.
 	UserAgent string
+	// MobileUserAgent sent on the mobile-retry attempt when the desktop
+	// attempt produces less than MinContentLength chars. Default
+	// DefaultMobileUserAgent. Set to "" to disable mobile retry.
+	MobileUserAgent string
 	// AllowPrivateAddresses disables the SSRF guard. Default false.
 	AllowPrivateAddresses bool
-	// MinContentLength is the tier-1-to-tier-2 escalation threshold.
-	// When the HTTP-tier result is shorter than this, the Fetcher
-	// escalates to Jina (if configured). Default DefaultMinContentLength.
+	// MinContentLength is the "good enough" threshold. Below this, the
+	// Fetcher tries additional same-origin tiers (AMP, mobile UA).
+	// Default DefaultMinContentLength.
 	MinContentLength int
-	// JinaBaseURL points at a Jina Reader endpoint. Empty disables
-	// the Jina tier — the fetcher then returns whatever the HTTP
-	// tier produced (or its error). Default DefaultJinaBaseURL.
-	// Set to "" to opt out.
-	JinaBaseURL string
-	// JinaAPIKey is the Bearer token for Jina. Empty → free tier.
-	JinaAPIKey string
 	// IncludeLinks preserves markdown links in the output. Default true.
 	IncludeLinks bool
-	// IncludeImages preserves markdown image tags. Default false
-	// (research-agent style consumption — text-only).
+	// IncludeImages preserves markdown image tags. Default false.
 	IncludeImages bool
-	// Logger is used for structured tier logs. Nil → slog.Default().
+	// DisableAMP turns off the <link rel="amphtml"> discovery + refetch.
+	// Default false (AMP enabled).
+	DisableAMP bool
+	// DisableMobileRetry turns off the mobile-UA retry. Default false.
+	DisableMobileRetry bool
+	// Logger is used for structured per-attempt logs. Nil → slog.Default().
 	Logger *slog.Logger
-	// HTTPClient overrides the underlying http.Client. Nil → a
-	// fresh client per Fetcher with HTTPTimeout applied.
+	// HTTPClient overrides the underlying http.Client. Nil → a fresh
+	// client per Fetcher with HTTPTimeout applied.
 	HTTPClient *http.Client
 }
 
@@ -66,13 +70,35 @@ type Fetcher struct {
 
 // Result is the output of a single Fetch call.
 type Result struct {
-	URL           string
-	Title         string
-	Content       string
+	// URL is the final URL used to produce the winning content
+	// (e.g. the AMP URL when AMP discovery won).
+	URL string
+	// RequestedURL is the URL the caller asked for.
+	RequestedURL string
+	// Title is the best title we could resolve (og:title >
+	// twitter:title > readability title > <title>).
+	Title string
+	// Content is the cleaned markdown body.
+	Content string
+	// ContentLength is len(Content).
 	ContentLength int
-	TierUsed      string
-	DurationMs    int64
-	StatusCode    int
+	// PublishedAt is best-effort RFC3339 from JSON-LD or meta tags.
+	// Empty when not discoverable.
+	PublishedAt string
+	// TierUsed is one of TierHTTP, TierAMP, TierMobile — which
+	// attempt produced the winning candidate.
+	TierUsed string
+	// SourceUsed is the extractor that produced the winning content:
+	// SourceReadability, SourceMeta, SourceNoscript, SourceJSONLD,
+	// or SourceRawHTML when readability/meta/noscript all came up empty.
+	SourceUsed string
+	// DurationMs is the total wall-clock time for the call.
+	DurationMs int64
+	// StatusCode is the HTTP status of the final fetch that produced
+	// the winning candidate.
+	StatusCode int
+	// AttemptsMade is the number of HTTP requests issued (>=1).
+	AttemptsMade int
 }
 
 // New constructs a Fetcher with the supplied config. Missing fields
@@ -100,109 +126,129 @@ func applyDefaults(cfg Config) Config {
 	if cfg.UserAgent == "" {
 		cfg.UserAgent = DefaultUserAgent
 	}
+	if cfg.MobileUserAgent == "" {
+		cfg.MobileUserAgent = DefaultMobileUserAgent
+	}
 	if cfg.MinContentLength <= 0 {
 		cfg.MinContentLength = DefaultMinContentLength
 	}
-	if cfg.JinaBaseURL == "" {
-		// Empty stays empty so callers can disable Jina by setting "".
-		// Only DefaultJinaBaseURL kicks in when the field is unset
-		// AND the caller didn't explicitly opt out. We can't tell
-		// "unset" from "empty" in a struct, so the documented contract
-		// is: leave the field zero → free-tier Jina via the default URL.
-		cfg.JinaBaseURL = DefaultJinaBaseURL
-	}
-	// IncludeLinks defaults to true; can't distinguish "unset" from
-	// "false" — so the caller must set it explicitly when they want
-	// links stripped. We bias to the more useful default.
+	// IncludeLinks default true is biased — caller must explicitly
+	// disable both link- and image-preservation to get the strip-all
+	// behaviour.
 	if !cfg.IncludeLinks && !cfg.IncludeImages {
 		cfg.IncludeLinks = true
 	}
 	return cfg
 }
 
-// Fetch retrieves targetURL, extracts its primary content, and returns
-// the result as markdown. The fetcher tries the fast HTTP tier first
-// and, if the result is shorter than Config.MinContentLength (or the
-// HTTP tier errors), escalates to Jina Reader when configured.
+// Fetch retrieves targetURL, runs the same-origin smart-fallback chain,
+// and returns the best candidate as markdown.
 //
-// Returns a non-nil Result with the best tier's output even on partial
-// failures; the (nil Result, error) case is reserved for "no tier
-// produced any usable content".
+// Order of operations:
+//  1. Desktop UA GET → extract via readability + meta + noscript →
+//     pick the longest candidate.
+//  2. If candidate is shorter than MinContentLength AND the page
+//     advertised an <link rel="amphtml">, GET the AMP URL → extract
+//     → pick longest among all candidates so far.
+//  3. If still shorter than MinContentLength AND MobileUserAgent is
+//     set, retry with mobile UA → extract → pick longest.
+//  4. Return whichever candidate has the most content (even if all
+//     three tiers came up short).
 func (f *Fetcher) Fetch(ctx context.Context, targetURL string) (*Result, error) {
 	if err := validateURL(targetURL, f.cfg.AllowPrivateAddresses); err != nil {
 		return nil, err
 	}
 	tStart := time.Now()
+	attempts := 0
 
-	httpRes, httpErr := f.fetchHTTPTier(ctx, targetURL)
-	if httpErr == nil && httpRes != nil && httpRes.ContentLength >= f.cfg.MinContentLength {
-		httpRes.DurationMs = time.Since(tStart).Milliseconds()
-		f.logResult(httpRes, nil)
-		return httpRes, nil
-	}
-	if httpErr != nil {
-		f.logger.Debug("webfetch tier-1 http failed", slog.String("url", targetURL), slog.String("error", httpErr.Error()))
-	} else if httpRes != nil {
-		f.logger.Debug("webfetch tier-1 http short", slog.String("url", targetURL), slog.Int("content_length", httpRes.ContentLength))
+	best, ampURL, err1 := f.attempt(ctx, targetURL, f.cfg.UserAgent, TierHTTP)
+	attempts++
+	if best != nil {
+		best.RequestedURL = targetURL
 	}
 
-	if f.cfg.JinaBaseURL != "" {
-		jinaRes, jinaErr := f.fetchJinaTier(ctx, targetURL)
-		if jinaErr == nil && jinaRes != nil && jinaRes.ContentLength > 0 {
-			jinaRes.DurationMs = time.Since(tStart).Milliseconds()
-			f.logResult(jinaRes, nil)
-			return jinaRes, nil
-		}
-		if jinaErr != nil {
-			f.logger.Debug("webfetch tier-2 jina failed", slog.String("url", targetURL), slog.String("error", jinaErr.Error()))
+	if (best == nil || best.ContentLength < f.cfg.MinContentLength) && !f.cfg.DisableAMP && ampURL != "" {
+		ampRes, _, ampErr := f.attempt(ctx, ampURL, f.cfg.UserAgent, TierAMP)
+		attempts++
+		if ampErr == nil && ampRes != nil {
+			ampRes.RequestedURL = targetURL
+			if best == nil || ampRes.ContentLength > best.ContentLength {
+				best = ampRes
+			}
 		}
 	}
 
-	// Fall back to whatever the HTTP tier produced, even if short.
-	if httpRes != nil && httpRes.ContentLength > 0 {
-		httpRes.DurationMs = time.Since(tStart).Milliseconds()
-		f.logResult(httpRes, nil)
-		return httpRes, nil
+	if (best == nil || best.ContentLength < f.cfg.MinContentLength) && !f.cfg.DisableMobileRetry && f.cfg.MobileUserAgent != "" {
+		mobileRes, _, mobileErr := f.attempt(ctx, targetURL, f.cfg.MobileUserAgent, TierMobile)
+		attempts++
+		if mobileErr == nil && mobileRes != nil {
+			mobileRes.RequestedURL = targetURL
+			if best == nil || mobileRes.ContentLength > best.ContentLength {
+				best = mobileRes
+			}
+		}
 	}
 
-	if httpErr != nil {
-		return nil, fmt.Errorf("%s: %w", errAllTiersFailed, httpErr)
+	if best == nil {
+		if err1 != nil {
+			return nil, fmt.Errorf("%s: %w", errAllTiersFailed, err1)
+		}
+		return nil, errors.New(errAllTiersFailed)
 	}
-	return nil, errors.New(errAllTiersFailed)
+
+	best.DurationMs = time.Since(tStart).Milliseconds()
+	best.AttemptsMade = attempts
+	f.logResult(best)
+	return best, nil
 }
 
-// FetchHTTPOnly skips the Jina escalation entirely. Useful when the
-// caller wants a strict no-third-party-call contract (e.g. air-gapped
-// tests, cost-paranoid runs).
-func (f *Fetcher) FetchHTTPOnly(ctx context.Context, targetURL string) (*Result, error) {
-	if err := validateURL(targetURL, f.cfg.AllowPrivateAddresses); err != nil {
-		return nil, err
-	}
-	tStart := time.Now()
-	res, err := f.fetchHTTPTier(ctx, targetURL)
+// attempt issues a single HTTP GET with the supplied User-Agent and
+// runs the full candidate pipeline (readability + meta + noscript +
+// JSON-LD). Returns the best candidate from this attempt and the
+// discovered amphtml URL (if any). The caller decides whether to
+// escalate to further attempts.
+func (f *Fetcher) attempt(ctx context.Context, targetURL, ua, tier string) (*Result, string, error) {
+	body, contentType, status, err := f.httpGet(ctx, targetURL, ua)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	res.DurationMs = time.Since(tStart).Milliseconds()
-	f.logResult(res, nil)
-	return res, nil
+
+	// Markdown / plain-text passthrough — no need to extract.
+	ct := detectContentType(contentType)
+	if ct == MimeMarkdown || ct == MimePlain {
+		content := trimAndCleanup(string(body))
+		return &Result{
+			URL:           targetURL,
+			Content:       content,
+			ContentLength: len(content),
+			TierUsed:      tier,
+			SourceUsed:    SourceRawHTML,
+			StatusCode:    status,
+		}, "", nil
+	}
+
+	html := string(body)
+	ampURL := discoverAMPLink(html, targetURL)
+
+	best := pickBestCandidate(html, targetURL, f.cfg.IncludeLinks, f.cfg.IncludeImages)
+	if best == nil {
+		return nil, ampURL, nil
+	}
+	best.URL = targetURL
+	best.TierUsed = tier
+	best.StatusCode = status
+	return best, ampURL, nil
 }
 
-func (f *Fetcher) logResult(r *Result, _ error) {
+func (f *Fetcher) logResult(r *Result) {
 	f.logger.Info("webfetch completed",
-		slog.String("url", r.URL),
+		slog.String("url", r.RequestedURL),
+		slog.String("final_url", r.URL),
 		slog.String("tier", r.TierUsed),
+		slog.String("source", r.SourceUsed),
 		slog.Int("content_length", r.ContentLength),
+		slog.Int("attempts", r.AttemptsMade),
 		slog.Int64("duration_ms", r.DurationMs),
 		slog.Int("status_code", r.StatusCode),
 	)
-}
-
-// hostFromURL is a tiny helper used in tests and the SSRF guard.
-func hostFromURL(raw string) string {
-	u, err := url.Parse(raw)
-	if err != nil || u == nil {
-		return ""
-	}
-	return u.Hostname()
 }
